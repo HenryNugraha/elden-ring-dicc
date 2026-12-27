@@ -3,6 +3,7 @@ name = "dicc"
 version = "0.1.0"
 edition = "2021"
 description = "Damage Indicator & Combat Counter for Elden Ring 2.7.2.0"
+license = "AGPL-3.0-only"
 publish = false
 
 [lib]
