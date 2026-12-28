@@ -189,6 +189,14 @@ fn draws() {
         let blank = screen.play(60).unwrap();
         screen.save(blank, &folder.join("0-no-fight.png")).unwrap();
 
+        // The menu's button is asking for a new hotkey, until it gives up.
+        dicc::hotkey::start_catching();
+        let asking = screen.play(10).unwrap();
+        screen.save(asking, &folder.join("0-hotkey.png")).unwrap();
+        while dicc::hotkey::catching(false).is_some() {
+            screen.play(30).unwrap();
+        }
+
         // The menu was used before any fight.
         hooks::COUNTER.lock().unwrap().preview(hooks::now());
         let empty = screen.play(45).unwrap();
@@ -198,9 +206,9 @@ fn draws() {
 
         let start = hooks::now() - 9.0;
         let fight = [
-            (0.0, Dealt(Weapon(177_760_000), 3823)), (0.9, Dealt(Weapon(9_270_000), 1204)), (1.7, Taken(496)), (2.6, Dealt(Spell(4000), 912)),
-            (3.4, Dealt(Status(6), 1450)), (4.2, Healed(620)), (5.1, Dealt(SpiritAsh(121_000_000), 1640)), (6.0, Dealt(Weapon(177_760_000), 2110)),
-            (6.8, Dealt(Weapon(177_760_000), 1987)), (7.7, Dealt(Status(260), 388)), (8.3, Taken(212)), (8.95, Dealt(Weapon(9_270_000), 1377)),
+            (0.0, Dealt(Weapon(177_760_000), 3823)), (0.9, Dealt(Weapon(9_270_000), 1204)), (1.7, Taken(Enemy(43_510_000, 1), 496)), (2.6, Dealt(Spell(4000), 912)),
+            (3.4, Dealt(Status(6), 1450)), (4.2, Healed(Item(1001), 620)), (5.1, Dealt(SpiritAsh(121_000_000), 1640)), (6.0, Dealt(Weapon(177_760_000), 2110)),
+            (6.8, Dealt(Weapon(177_760_000), 1987)), (7.7, Dealt(Skill(100), 2388)), (8.3, Worn(Status(5), 212)), (8.4, Taken(Enemy(43_510_000, 1), 141)), (8.4, Taken(Enemy(43_510_000, 2), 98)), (8.5, Healed(Spell(6420), 195)), (8.6, Taken(Enemy(43_510_000, 1), 141)), (8.7, Taken(Fall, 302)), (8.95, Dealt(Weapon(9_270_000), 1377)),
         ];
         fight.iter().for_each(|(t, e)| hooks::COUNTER.lock().unwrap().record(start + t, *e));
         hooks::COUNTER.lock().unwrap().view = View::Feed;
@@ -209,11 +217,14 @@ fn draws() {
             ("s-size-50", Config { size: 50.0, ..usual }),
             ("s-size-150", Config { size: 150.0, ..usual }),
             ("s-opacity-40", Config { opacity: 40.0, ..usual }),
-            ("s-top-right", Config { position: Position::Top, ..usual }),
-            ("s-bottom-right", Config { position: Position::Bottom, ..usual }),
+            ("s-top-right", Config { position: Position::TopRight, ..usual }),
+            ("s-bottom-right", Config { position: Position::BottomRight, ..usual }),
             ("s-left-low", Config { position: Position::Custom, x: 1100.0, y: 1000.0, ..usual }),
             ("s-left-bottom", Config { position: Position::Custom, bottom: true, x: 1100.0, y: 40.0, ..usual }),
             ("s-bottom-too-high", Config { position: Position::Custom, bottom: true, y: 1000.0, ..usual }),
+            ("l-top", Config { position: Position::TopLeft, ..usual }),
+            ("l-middle", Config { position: Position::MiddleLeft, ..usual }),
+            ("l-bottom", Config { position: Position::BottomLeft, ..usual }),
             ("s-too-far", Config { position: Position::Custom, x: 1900.0, size: 150.0, ..usual }),
         ];
         for (name, wanted) in settings_to_try {
@@ -231,13 +242,13 @@ fn draws() {
         screen.save(feed, &folder.join("2-feed.png")).unwrap();
 
         // The same fight with friends.
-        let mate = |id: u64, name: &str, up: bool| Mate { id, name: name.into(), chr: 0, up: Some(up) };
+        let mate = |id: u64, name: &str, up: bool| Mate { id, name: name.into(), chr: 0, handle: 0, up: Some(up) };
         let at = hooks::now();
         {
             let mut counter = hooks::COUNTER.lock().unwrap();
             let theirs = [
-                (7, Dealt(Spell(4602), 5210)), (7, Dealt(Weapon(97_300_000), 2904)), (7, Taken(1180)), (7, Healed(800)), (7, Dealt(Burn(9020), 640)),
-                (8, Dealt(Weapon(1_000_000), 1533)), (8, Dealt(Item(300), 410)), (8, Taken(96)), (9, Dealt(Spell(4000), 777)), (10, Taken(300)), (11, Healed(55)),
+                (7, Dealt(Spell(4602), 5210)), (7, Dealt(Weapon(97_300_000), 2904)), (7, Taken(Enemy(46_900_000, 1), 1180)), (7, Healed(Spell(6420), 800)), (7, Dealt(Burn(9020), 640)),
+                (8, Dealt(Weapon(1_000_000), 1533)), (8, Dealt(Item(300), 410)), (8, Taken(Fall, 96)), (9, Dealt(Spell(4000), 777)), (10, Taken(Enemy(0, 0), 300)), (11, Healed(Other, 55)),
             ];
             theirs.iter().enumerate().for_each(|(i, (id, e))| counter.record_for(at - 1.0 + i as f64 * 0.05, *id, *e));
             counter.enemy_lost(at, 58_000);
@@ -252,12 +263,23 @@ fn draws() {
         ];
         for (name, mates) in parties {
             *MATES.lock().unwrap() = mates;
-            for (position, place) in [(Position::Middle, ""), (Position::Bottom, "-bottom")] {
+            for (position, place) in [(Position::MiddleRight, ""), (Position::BottomRight, "-bottom")] {
                 settings::change(|c| c.position = position);
                 // Saving pictures takes longer than a fight lingers.
                 hooks::COUNTER.lock().unwrap().preview(hooks::now());
                 let buffer = screen.play(40).unwrap();
                 screen.save(buffer, &folder.join(format!("{name}{place}.png"))).unwrap();
+            }
+        }
+
+        // On the left with a friend, and with a full session.
+        for (name, count) in [("two", 1), ("four", 3), ("six", 5)] {
+            *MATES.lock().unwrap() = [(7, "Aldric"), (8, "Longest Name Xyz"), (9, "Mira"), (10, "Oren"), (11, "Sable")][..count].iter().map(|(id, name)| mate(*id, name, true)).collect();
+            for (position, place) in [(Position::TopLeft, "top"), (Position::MiddleLeft, "middle"), (Position::BottomLeft, "bottom")] {
+                settings::change(|c| c.position = position);
+                hooks::COUNTER.lock().unwrap().preview(hooks::now());
+                let buffer = screen.play(40).unwrap();
+                screen.save(buffer, &folder.join(format!("l-{name}-{place}.png"))).unwrap();
             }
         }
 
@@ -273,7 +295,7 @@ fn draws() {
             counter.enemy_lost(now, 20_000);
         }
         *MATES.lock().unwrap() = vec![mate(7, "Aldric", false), mate(8, "Mira", true)];
-        settings::change(|c| c.position = Position::Middle);
+        settings::change(|c| c.position = Position::MiddleRight);
         let buffer = screen.play(40).unwrap();
         screen.save(buffer, &folder.join("9-one-away.png")).unwrap();
         // Now they arrive, with everything they did so far.

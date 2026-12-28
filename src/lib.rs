@@ -1,6 +1,6 @@
 //! DICC: Damage Indicator & Combat Counter. Watches HP changes, credits them, and draws the result.
 //! It never writes to game memory apart from the hook jumps themselves, and asks the game to move
-//! two parts of its HUD.
+//! a few parts of its HUD.
 
 pub mod catalog;
 pub mod config;
@@ -12,7 +12,9 @@ pub mod fight;
 pub mod files;
 pub mod game;
 pub mod hooks;
+pub mod hotkey;
 pub mod hud;
+pub mod links;
 pub mod log;
 pub mod menu;
 pub mod overlay;
@@ -34,7 +36,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW,
 };
 
-/// Folder this DLL was loaded from, so the log lands next to it.
+/// Folder this DLL was loaded from. The settings and the log are next to it.
 fn folder_of(module: HMODULE) -> Option<PathBuf> {
     let mut name = [0u16; 1024];
     let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
@@ -44,12 +46,14 @@ fn folder_of(module: HMODULE) -> Option<PathBuf> {
 
 fn start(module: usize) {
     let Some(folder) = folder_of(module as HMODULE) else { return };
-    log::open(&folder.join("dicc.log"));
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     if !unsafe { game::is_the_game(base) } {
-        return log::line("not watching: this is not Elden Ring");
+        return;
     }
     settings::open(folder.join("dicc.ini"));
+    if settings::now().log {
+        log::open(&folder.join("dicc.log"));
+    }
     hooks::COUNTER.lock().unwrap().view = settings::now().view;
     std::thread::spawn(move || unsafe { menu::add(module as HMODULE) });
     // The mod folder is the one above dll/ with the game's parameters in it.

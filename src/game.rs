@@ -27,6 +27,12 @@ pub const HUD_FIND: Site = Site { name: "find HUD part", rva: 0x74b5f0, head: [0
 pub const HUD_PLACE: Site = Site { name: "place HUD part", rva: 0xd872c0, head: [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x48, 0x8d, 0x68, 0xc8] };
 pub const HUD_RELEASE: Site = Site { name: "release HUD part", rva: 0xd82cf0, head: [0x48, 0x89, 0x4c, 0x24, 0x08, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7] };
 
+/// Friends' health bars are put back every frame, at spots kept in the HUD's root: x and y for
+/// each of seven, filled from the top. Here the game works out which spot is next.
+pub const FRIEND_SPOT: Site = Site { name: "friends' health bars", rva: 0x8ca3c0, head: [0x49, 0x63, 0xc6, 0x48, 0x05, 0x91, 0x3c, 0x00, 0x00, 0x48, 0x8d, 0x14] };
+pub const FRIEND_SPOTS: usize = 0x3c91 * 8;
+pub type FriendSpots = [[f32; 2]; 7];
+
 const WORLD_CHR_MAN: usize = 0x3d6d018;
 const MAIN_PLAYER: usize = 0x1e508;
 
@@ -56,6 +62,8 @@ pub struct Player {
     pub name: Option<String>,
     /// Their character, or 0 while it isn't loaded.
     pub chr: usize,
+    /// That character's handle, which is how hits and effects say who caused them.
+    pub handle: u64,
     /// Where that character stands.
     pub at: Option<Place>,
     pub me: bool,
@@ -72,17 +80,19 @@ pub struct Place {
 
 impl Place {
     /// Metres between two characters. Spots only compare on the same map: someone still in a
-    /// catacomb kept their spot in there while I was outside, and seemed to be 7 metres away. The
-    /// open world's squares are 256 metres wide, so two that don't touch are far apart too.
+    /// catacomb kept their spot in there while I was outside, and seemed to be 7 metres away. In the
+    /// open world, squares that don't touch are far apart too.
     pub fn distance(&self, other: &Place) -> f32 {
-        let ([area, x, z, _], [other_area, other_x, other_z, _]) = (self.block.to_be_bytes(), other.block.to_be_bytes());
+        let ([area, x, ..], [other_area, other_x, ..]) = (self.block.to_be_bytes(), other.block.to_be_bytes());
         let known = area != NO_AREA && other_area != NO_AREA;
         if known && (area != other_area || SMALL_DUNGEONS.contains(&area) && x != other_x) {
             return f32::INFINITY;
         }
-        let squares = x.abs_diff(other_x).max(z.abs_diff(other_z));
-        if area == other_area && OPEN_WORLD.contains(&area) && squares > 1 {
-            return f32::from(squares - 1) * 256.0;
+        if area == other_area && OPEN_WORLD.contains(&area) {
+            let between = squares_between(self.block, other.block);
+            if between > 0 {
+                return f32::from(between) * SQUARE;
+            }
         }
         self.spot.iter().zip(other.spot).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
     }
@@ -90,6 +100,23 @@ impl Place {
 
 /// The Lands Between and the Realm of Shadow.
 const OPEN_WORLD: [u8; 2] = [60, 61];
+/// Metres along one side of the open world's smallest squares.
+const SQUARE: f32 = 256.0;
+
+/// How many of the smallest squares lie between two parts of the open world. The big rocks and
+/// bridges sit in squares two or four times as wide, which count in their own steps: m60_10_08_02 is
+/// around m60_42_34_00. Whoever stands on one is in the big square, right next to someone in a small one.
+fn squares_between(one: u32, other: u32) -> u16 {
+    let sides = |block: u32| {
+        let [_, x, z, kind] = block.to_be_bytes();
+        // The last digit is the size. The one before it is the state of the map, like after Radahn.
+        let size = match kind % 10 { 1 => 2, 2 => 4, _ => 1 };
+        [x, z].map(|n| (u16::from(n) * size, u16::from(n) * size + size - 1))
+    };
+    let between = |(a, b): ((u16, u16), (u16, u16))| a.0.saturating_sub(b.1 + 1).max(b.0.saturating_sub(a.1 + 1));
+    let ([x, z], [other_x, other_z]) = (sides(one), sides(other));
+    between((x, other_x)).max(between((z, other_z)))
+}
 /// Catacombs, caves, tunnels and the like. The second number says which one.
 const SMALL_DUNGEONS: std::ops::RangeInclusive<u8> = 30..=43;
 /// Right after a loading screen, before the game knows.
@@ -138,7 +165,7 @@ fn list_players(base: usize) -> Option<Vec<Player>> {
         let chr = loaded.iter().find(|(owner, _)| *owner == id).map_or(0, |(_, chr)| *chr);
         let name = peek(chr, 0x580).and_then(|data| letters::<17>(data, 0x9c));
         let me = peek::<u8>(entry, 0xe9)? != 0 || (chr != 0 && chr == unsafe { main_player(base) });
-        Some(Player { id, name, chr, at: place(chr), me })
+        Some(Player { id, name, chr, handle: peek(chr, 0x8).unwrap_or(NOBODY), at: place(chr), me })
     };
     Some((0..count).filter_map(player).collect())
 }
@@ -172,6 +199,42 @@ pub unsafe fn held_weapon(base: usize) -> Option<i32> {
     if grip == LEFT_IN_BOTH_HANDS { left } else { right.filter(armed).or(left.filter(armed)).or(right) }
 }
 
+/// The spell I cast last, as it's called in the list. Picking another one doesn't change it.
+pub unsafe fn last_cast(base: usize) -> Option<i32> {
+    const MODULES: usize = 0x190;
+    const MAGIC: usize = 0x60;
+    let me = Some(main_player(base)).filter(|p| *p != 0)?;
+    let modules = Some(read::<usize>(me, MODULES)).filter(|p| *p != 0)?;
+    let magic = Some(read::<usize>(modules, MAGIC)).filter(|p| *p != 0)?;
+    Some(read::<i32>(magic, 0x18)).filter(|id| *id > 0)
+}
+
+/// The animations my character just played, the latest first. Skills have their own, numbered from
+/// 600 million up. The game keeps the last ten in a ring and queues each one again every frame.
+pub fn my_animations(base: usize) -> Vec<i32> {
+    const TIME_ACT: usize = 0x18;
+    const RING: usize = 10;
+    let ring = || -> Option<([[u32; 4]; RING], u32)> {
+        let time_act = peek(peek(unsafe { main_player(base) }, 0x190)?, TIME_ACT)?;
+        Some((peek(time_act, 0x20)?, peek(time_act, 0xc0)?))
+    };
+    let Some((played, next)) = ring() else { return vec![] };
+    let mut latest: Vec<i32> = Vec::new();
+    for back in 1..=RING {
+        let id = played[(next as usize % RING + RING - back) % RING][0] as i32;
+        if id > 0 && !latest.contains(&id) {
+            latest.push(id);
+        }
+    }
+    latest
+}
+
+/// The file with the animations of the skill my character is using, if any. An animation's number
+/// starts with its file's.
+pub fn my_skill(base: usize) -> Option<i32> {
+    my_animations(base).into_iter().map(|id| id / 1_000_000).find(|file| (600..1000).contains(file))
+}
+
 /// My character's name.
 pub unsafe fn my_name(base: usize) -> Option<String> {
     let player = my_data(base)?;
@@ -180,10 +243,11 @@ pub unsafe fn my_name(base: usize) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Is a boss's health bar up? The game also has a "boss fight is on" flag (game data 0xc0), but in
-/// co-op that one stayed on for minutes after the boss was dead.
-pub fn boss_fight(base: usize) -> bool {
-    boss_bars(base).is_some_and(|bars| bars.iter().any(|bar| bar.whose as u32 != u32::MAX))
+/// The bosses whose health bar is up, by the number of their name, which is the same on every PC. The
+/// game also has a "boss fight is on" flag (game data 0xc0), but in co-op that one stayed on for
+/// minutes after the boss was dead.
+pub fn bosses(base: usize) -> Vec<i32> {
+    boss_bars(base).into_iter().flatten().filter(|bar| bar.whose as u32 != u32::MAX).map(|bar| bar.name).collect()
 }
 
 /// One of the three places for a boss's health bar.
@@ -224,6 +288,38 @@ pub fn hud_state(base: usize) -> Option<Hud> {
     let parts: [u8; 14] = peek(hud, AUTO_HIDE + 0x48)?;
     let gear = parts[7..=10].iter().any(|p| *p != 0);
     (setting == AUTO).then_some(if gear { Hud::Up } else { Hud::Away })
+}
+
+/// What the game code that changed someone's HP was doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doer {
+    Fall,
+    /// Puts HP back to a value, like after a loading screen, or raises it along with max HP.
+    /// Nobody was hurt or healed.
+    Reset,
+    Else,
+}
+
+/// Goes by where the game's own code returns to, the closest first, as offsets in the exe.
+pub fn doer(callers: &[usize]) -> Doer {
+    /// Inside the two functions that add to HP and take from it.
+    const CHANGE: [usize; 2] = [0x436b56, 0x436bf9];
+    /// Landing hurts by a share of max HP. Falling out of the world takes everything.
+    const LANDED: usize = 0x44e8d5;
+    const VOID: usize = 0x44e1ac;
+    const NEW_MAX: usize = 0x43809a;
+    /// Everyone else who calls "set HP to this".
+    const SET: [usize; 23] = [
+        0x3d6a5b, 0x3d6e78, 0x3ee76a, 0x3f2a0f, 0x3f2a85, 0x3f588b, 0x3f5b7f, 0x3f873f, 0x3f9274, 0x3fcd67, 0x400408, 0x50dd7d,
+        0x50f66e, 0x50f869, 0x65936c, 0x65a815, 0x9f9d04, 0x9fb3fa, 0xafdfa8, 0xafe0f8, 0xafe4d9, 0xb03023, 0xb035b9,
+    ];
+    match callers {
+        [change, LANDED, ..] if CHANGE.contains(change) => Doer::Fall,
+        [change, NEW_MAX, ..] if CHANGE.contains(change) => Doer::Reset,
+        [VOID, ..] => Doer::Fall,
+        [first, ..] if SET.contains(first) => Doer::Reset,
+        _ => Doer::Else,
+    }
 }
 
 /// No character or no id.
@@ -353,6 +449,9 @@ pub struct Effect {
     pub from: u64,
     /// HP change this effect asks for: negative hurts, positive heals.
     pub amount: f32,
+    /// Which of the tick's three HP changes it goes into: the usual one, flasks, or damage that is
+    /// kept apart.
+    pub part: usize,
 }
 
 /// Walks a character's effect list with the game's own "does this tick now" test.
@@ -368,11 +467,14 @@ pub unsafe fn ticking_effects(effects: usize, max_hp: i32) -> Vec<Effect> {
         let row: usize = read(entry, 0);
         if flags & 0x800c_0003 == 0 && flags & 4 != 0 && row != 0 {
             let scale: f32 = [0x50, 0x54, 0x58, 0x5c].iter().map(|&o| read::<f32>(entry, o)).product();
-            let percent: f32 = read(row, 0x9c);
-            let flat = read::<i32>(row, 0xa0) as f32;
-            let amount = -(percent * max_hp as f32 * 0.01 + flat) * scale;
-            if amount != 0.0 {
-                found.push(Effect { id: read(entry, 0x8), state: read(row, 0x156), from: read(entry, 0x68), amount });
+            let asks = |percent: f32, flat: i32| -(percent * max_hp as f32 * 0.01 + flat as f32) * scale;
+            let usual = asks(read(row, 0x9c), read(row, 0xa0));
+            let flask = asks(read::<i32>(row, 0x2f4) as f32, read(row, 0x2f8));
+            let apart = usual < 0.0 && read::<u8>(row, 0x160) & 8 != 0;
+            for (amount, part) in [(usual, if apart { 2 } else { 0 }), (flask, 1)] {
+                if amount != 0.0 {
+                    found.push(Effect { id: read(entry, 0x8), state: read(row, 0x156), from: read(entry, 0x68), amount, part });
+                }
             }
         }
         entry = read(entry, 0x30);

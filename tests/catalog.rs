@@ -30,14 +30,14 @@ fn reads_the_installed_mod() {
     }
     assert_eq!(names().describe(Weapon(110_000)).0, "Unarmed", "bare hands have no icon in the game either");
     assert_eq!(names().describe(Weapon(1)), ("Weapon", None), "unknown ids still get a name");
-    assert_eq!(names().owner(3120, -1), Some(Weapon(97_300_000)), "Dreadscale Odachi's aura");
+    assert_eq!(names().owner(3120, -1).map(|s| names().describe(s).0), Some("Tyrant's Cataclysm"), "the aura of Dreadscale Odachi's skill");
 
     // For comparing by hand: everything it knows, and any icon.
     let Ok(out) = std::env::var("DICC_DUMP") else { return };
     let mut text: Vec<String> = names().all().map(|(s, name, icon)| format!("{s:?}\t{icon}\t{}\t{name}", names().has_icon(icon))).collect();
     text.extend(names().all_owners().map(|(b, s)| format!("owner {b}\t{s:?}")));
     text.extend(names().all_bullets().map(|(b, s)| format!("bullet {b}\t{s:?}")));
-    text.extend(names().all_lasting().map(|(e, s)| format!("lasting {e}\t{s:?}")));
+    text.extend(names().all_effects().map(|(e, s)| format!("effect {e}\t{s:?}")));
     std::fs::write(Path::new(&out).join("catalog.txt"), text.join("\n")).unwrap();
     for id in std::env::var("DICC_ICONS").unwrap_or_default().split(',').filter_map(|i| i.parse().ok()) {
         std::fs::write(Path::new(&out).join(format!("{id}.rgba")), names().picture(id).unwrap().rgba).unwrap();

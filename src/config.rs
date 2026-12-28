@@ -2,39 +2,62 @@
 //! edits made by hand stay.
 
 use crate::fight::View;
+use crate::hotkey::Hotkey;
 use std::io::ErrorKind;
 use std::path::Path;
 
 const HEADER: &str = "; Damage Indicator & Combat Counter";
 /// Every setting's name in the file, and the note above it.
-const SETTINGS: [(&str, &str); 10] = [
-    ("key", "key: F1 to F12, or one letter or digit"),
+const SETTINGS: [(&str, &str); 16] = [
+    ("key", "key: one key, with Ctrl, Shift or Alt in front if you like. Examples: F6, Ctrl+K, Shift+Num 1, Page Up, Mouse 4"),
     ("view", "view: feed (slots and feed), slots or off. The key changes this too."),
-    ("position", "position: top, middle (below the debuff bars), bottom or custom"),
-    ("vertical align", "vertical align: top or bottom. This, x and y are only used by position = custom."),
-    ("x", "x: distance from the right side, in pixels of a 1080p screen (scaled up on bigger screens)"),
+    ("position", "position: top-right, middle-right, bottom-right, top-left, middle-left, bottom-left or custom. On the left, top starts below your own HP bars and bottom ends above your gear."),
+    ("horizontal align", "horizontal align: right or left. This and the next three are only used by position = custom."),
+    ("vertical align", "vertical align: top or bottom. From the bottom it stacks upwards."),
+    ("x", "x: distance from the side chosen in horizontal align, in pixels of a 1080p screen (scaled up on bigger screens)"),
     ("y", "y: distance from the top or bottom, same pixels"),
     ("opacity", "opacity: 10 to 100, in percent"),
     ("size", "size: 50 to 150, in percent"),
-    ("move debuff bars", "move debuff bars: moves the game's own to the lower middle. auto (only if DICC is set to that spot), always or never"),
+    ("move overlapping ui", "move overlapping ui: auto or never, the same as in the menu. Never leaves all of the game's UI alone, whatever the next five say."),
+    ("move debuff bars", "move debuff bars: auto moves them to the lower middle if DICC would cover them. always moves them anyway, never leaves them alone. These five are only in this file, which is read when the game starts."),
     ("move loot", "move loot: the same for item pickups"),
+    ("move compass", "move compass: the same, but to the top middle. Some HUD mods put it on the right."),
+    ("move friend bars", "move friend bars: auto moves friends' health bars next to DICC if it would cover them, never leaves them alone"),
+    ("move spirit ash bar", "move spirit ash bar: auto moves the health bar of your spirit ashes to the right of your gear if DICC would cover it, never leaves it alone"),
+    ("log", "log: on or off (true or false and 1 or 0 work too, blank is off). On writes every hit to dicc.log, for finding out what went wrong. Read when the game starts."),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Position {
-    Top,
-    Middle,
-    Bottom,
-    /// Wherever `bottom`, `x` and `y` say.
+    TopRight,
+    MiddleRight,
+    BottomRight,
+    TopLeft,
+    MiddleLeft,
+    BottomLeft,
+    /// Wherever `left`, `bottom`, `x` and `y` say.
     Custom,
 }
 
 impl Position {
     /// In the menu's order. The file has the same names in small letters.
-    pub const ALL: [(Self, &str); 4] = [(Self::Top, "Top"), (Self::Middle, "Middle"), (Self::Bottom, "Bottom"), (Self::Custom, "Custom")];
+    pub const ALL: [(Self, &str); 7] = [
+        (Self::TopRight, "Top-Right"), (Self::MiddleRight, "Middle-Right"), (Self::BottomRight, "Bottom-Right"),
+        (Self::TopLeft, "Top-Left"), (Self::MiddleLeft, "Middle-Left"), (Self::BottomLeft, "Bottom-Left"),
+        (Self::Custom, "Custom"),
+    ];
 
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|(p, _)| *p == self).map_or("", |(_, name)| name)
+    }
+
+    /// Files from before there was a left side only say top, middle or bottom.
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.to_lowercase().replace([' ', '_'], "-");
+        Self::ALL.into_iter().find(|(_, name)| {
+            let name = name.to_lowercase();
+            name == value || name.strip_suffix("-right") == Some(&value)
+        }).map(|(p, _)| p)
     }
 }
 
@@ -59,6 +82,15 @@ impl Move {
     }
 }
 
+/// A session too tall for the screen slides towards the edge it is aligned to, then shrinks.
+/// These are how close to that edge it may slide, and how close to the other one it may grow.
+const FROM_TOP: [f32; 2] = [48.0, 20.0];
+const FROM_BOTTOM: [f32; 2] = [100.0, 48.0];
+/// On the left it stays between my own HP bars with a row of buffs, and my gear with the name of
+/// a skill above it.
+const BELOW_MY_BARS: f32 = 155.0;
+const ABOVE_MY_GEAR: f32 = 420.0;
+
 /// Where to draw, in pixels of a 1080p screen.
 pub struct Place {
     pub right: bool,
@@ -67,40 +99,64 @@ pub struct Place {
     /// Both from the edges it is aligned to.
     pub x: f32,
     pub y: f32,
+    /// How close to that edge it may slide, and how close to the other one it may grow.
+    pub near: f32,
+    pub far: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
-    /// Windows virtual key code.
-    pub key: i32,
+    pub key: Hotkey,
     pub view: View,
     pub position: Position,
-    /// These three are the custom position.
+    /// These four are the custom position.
+    pub left: bool,
     pub bottom: bool,
     pub x: f32,
     pub y: f32,
     /// Both in percent.
     pub opacity: f32,
     pub size: f32,
+    /// Whether the next five count at all.
+    pub move_ui: bool,
+    /// These are only in the file, not in the menu.
     pub bars: Move,
     pub loot: Move,
+    pub compass: Move,
+    /// Friends' health bars and the one of my spirit ashes. True is auto.
+    pub friends: bool,
+    pub ashes: bool,
+    pub log: bool,
 }
 
 impl Config {
-    pub const DEFAULT: Self = Self { key: 0x75, view: View::Feed, position: Position::Top, bottom: false, x: 50.0, y: 300.0, opacity: 65.0, size: 65.0, bars: Move::Auto, loot: Move::Auto };
+    pub const DEFAULT: Self = Self { key: Hotkey::alone(0x75), view: View::Feed, position: Position::TopRight, left: false, bottom: false, x: 50.0, y: 300.0, opacity: 70.0, size: 70.0, move_ui: true, bars: Move::Auto, loot: Move::Auto, compass: Move::Auto, friends: true, ashes: true, log: false };
 
     /// The presets go by the game's own layout, in menu/01_000_fe.gfx: status bars from 102 down,
-    /// 35 each, pickups from 876 up, runes at about 990.
+    /// 35 each, pickups from 876 up, runes at about 990. On the left: my bars down to 104, a row
+    /// of buffs to 143, the name of a skill just chosen from 674, my gear from 777.
     pub fn place(&self) -> Place {
-        let preset = Place { right: true, bottom: false, x: 10.0, y: 10.0 };
+        let preset = |right, bottom, y| {
+            let [near, far] = match (right, bottom) {
+                (true, false) => FROM_TOP,
+                (true, true) => FROM_BOTTOM,
+                (false, false) => [BELOW_MY_BARS, ABOVE_MY_GEAR],
+                (false, true) => [ABOVE_MY_GEAR, BELOW_MY_BARS],
+            };
+            Place { right, bottom, x: 10.0, y, near, far }
+        };
         match self.position {
             // Tight in the corner, which the debuff bars leave.
-            Position::Top => preset,
+            Position::TopRight => preset(true, false, 10.0),
             // Clear of five status bars. More than that at once is rare.
-            Position::Middle => Place { y: 300.0, ..preset },
+            Position::MiddleRight => preset(true, false, 300.0),
             // Just above the runes.
-            Position::Bottom => Place { bottom: true, y: 80.0, ..preset },
-            Position::Custom => Place { bottom: self.bottom, x: self.x, y: self.y, ..preset },
+            Position::BottomRight => preset(true, true, 80.0),
+            Position::TopLeft => preset(false, false, BELOW_MY_BARS),
+            Position::MiddleLeft => preset(false, false, 300.0),
+            Position::BottomLeft => preset(false, true, ABOVE_MY_GEAR),
+            // The player chose this spot, so on the left it may cover what the presets there don't.
+            Position::Custom => Place { right: !self.left, x: self.x, ..preset(true, self.bottom, self.y) },
         }
     }
 }
@@ -111,22 +167,17 @@ impl Default for Config {
     }
 }
 
-fn key_code(name: &str) -> Option<i32> {
-    let name = name.to_ascii_uppercase();
-    if let Some(number) = name.strip_prefix('F').and_then(|n| n.parse::<i32>().ok()) {
-        return (1..=12).contains(&number).then_some(0x6f + number);
-    }
-    match name.as_bytes() {
-        [c] if c.is_ascii_alphanumeric() => Some((*c).into()),
+/// Settings that are auto or never.
+fn auto(value: &str) -> Option<bool> {
+    match value.to_lowercase().as_str() {
+        "auto" | "on" | "true" | "1" => Some(true),
+        "never" | "off" | "false" | "0" => Some(false),
         _ => None,
     }
 }
 
-pub fn key_name(code: i32) -> String {
-    match code {
-        0x70..=0x7b => format!("F{}", code - 0x6f),
-        _ => u8::try_from(code).map_or('?', char::from).to_string(),
-    }
+fn auto_name(auto: bool) -> String {
+    if auto { "auto" } else { "never" }.into()
 }
 
 /// Which setting a line of the file is about, and its value.
@@ -144,15 +195,21 @@ impl Config {
         for (name, value) in text.lines().filter_map(setting) {
             let number = value.trim_end_matches('%').trim().parse::<f32>().ok().filter(|n| n.is_finite());
             match name {
-                "key" => config.key = key_code(value).unwrap_or(config.key),
+                "key" => config.key = Hotkey::parse(value).unwrap_or(config.key),
                 "view" => config.view = [View::Slots, View::Feed, View::Off].into_iter().find(|v| view_name(*v).eq_ignore_ascii_case(value)).unwrap_or(config.view),
-                "position" => config.position = Position::ALL.into_iter().find(|(_, name)| name.eq_ignore_ascii_case(value)).map_or(config.position, |(p, _)| p),
+                "position" => config.position = Position::parse(value).unwrap_or(config.position),
+                "horizontal align" => config.left = value.eq_ignore_ascii_case("left"),
                 "vertical align" => config.bottom = value.eq_ignore_ascii_case("bottom"),
                 "x" => config.x = number.unwrap_or(config.x),
                 "y" => config.y = number.unwrap_or(config.y),
                 "opacity" => config.opacity = number.map_or(config.opacity, |n| n.clamp(10.0, 100.0)),
+                "move overlapping ui" => config.move_ui = auto(value).unwrap_or(config.move_ui),
                 "move debuff bars" => config.bars = Move::parse(value).unwrap_or(config.bars),
                 "move loot" => config.loot = Move::parse(value).unwrap_or(config.loot),
+                "move compass" => config.compass = Move::parse(value).unwrap_or(config.compass),
+                "move friend bars" => config.friends = auto(value).unwrap_or(config.friends),
+                "move spirit ash bar" => config.ashes = auto(value).unwrap_or(config.ashes),
+                "log" => config.log = ["on", "true", "1"].iter().any(|yes| value.eq_ignore_ascii_case(yes)),
                 _ => config.size = number.map_or(config.size, |n| n.clamp(50.0, 150.0)),
             }
         }
@@ -161,15 +218,21 @@ impl Config {
 
     fn value(&self, name: &str) -> String {
         match name {
-            "key" => key_name(self.key),
+            "key" => self.key.to_string(),
             "view" => view_name(self.view).into(),
             "position" => self.position.name().to_lowercase(),
+            "horizontal align" => if self.left { "left" } else { "right" }.into(),
             "vertical align" => if self.bottom { "bottom" } else { "top" }.into(),
             "x" => self.x.to_string(),
             "y" => self.y.to_string(),
             "opacity" => self.opacity.to_string(),
+            "move overlapping ui" => auto_name(self.move_ui),
             "move debuff bars" => self.bars.name(),
             "move loot" => self.loot.name(),
+            "move compass" => self.compass.name(),
+            "move friend bars" => auto_name(self.friends),
+            "move spirit ash bar" => auto_name(self.ashes),
+            "log" => if self.log { "on" } else { "off" }.into(),
             _ => self.size.to_string(),
         }
     }
@@ -240,18 +303,25 @@ mod tests {
 
     #[test]
     fn reads_changes_and_survives_typos() {
-        let c = Config::parse("key = f10\r\nVertical Align = Bottom\r\nx = 12\r\ny = lots\r\nnonsense\r\nposition = Bottom\r\nview = Feed\r\nopacity = 80%\r\nsize = 900\r\nMove Loot = NEVER\r\nmove debuff bars = maybe");
-        assert_eq!(c, Config { key: 0x79, view: View::Feed, position: Position::Bottom, bottom: true, x: 12.0, y: 300.0, opacity: 80.0, size: 150.0, bars: Move::Auto, loot: Move::Never });
-        assert_eq!(Config::parse("\u{feff}key = K").key, 0x4b);
-        assert_eq!(Config::parse("position = somewhere").position, Position::Top);
+        let c = Config::parse("key = f10\r\nVertical Align = Bottom\r\nx = 12\r\ny = lots\r\nnonsense\r\nposition = Bottom\r\nview = Feed\r\nopacity = 80%\r\nsize = 900\r\nMove Loot = NEVER\r\nmove debuff bars = maybe\r\nMove Compass = Always\r\nMove Overlapping UI = Never\r\nHorizontal Align = LEFT\r\nMove Friend Bars = Always\r\nMove Spirit Ash Bar = never\r\nLog = On");
+        assert_eq!(c, Config { key: Hotkey::alone(0x79), view: View::Feed, position: Position::BottomRight, left: true, bottom: true, x: 12.0, y: 300.0, opacity: 80.0, size: 150.0, move_ui: false, bars: Move::Auto, loot: Move::Never, compass: Move::Always, friends: true, ashes: false, log: true });
+        assert_eq!(Config::parse("\u{feff}key = ctrl + k").key.to_string(), "Ctrl+K");
+        assert_eq!(Config::parse("position = somewhere").position, Position::TopRight);
         for (position, name) in Position::ALL {
-            assert_eq!(Config::parse(&format!("position = {name}")).position, position);
+            for name in [name.to_owned(), name.to_uppercase(), name.replace('-', " "), name.replace("-Right", "")] {
+                assert_eq!(Config::parse(&format!("position = {name}")).position, position, "{name}");
+            }
         }
-        assert_eq!(Config::parse("key = F13").key, 0x75);
-        assert_eq!(Config::parse("; key = F9").key, 0x75);
-        for key in ["F1", "F12", "K", "7"] {
-            assert_eq!(key_name(key_code(key).unwrap()), key);
+        assert_eq!(Config::parse("key = F33").key, Config::DEFAULT.key);
+        for (value, on) in [("on", true), ("True", true), ("1", true), ("off", false), ("FALSE", false), ("0", false), ("", false), ("maybe", false)] {
+            let text = format!("log = {value}");
+            assert_eq!(Config::parse(&text).log, on, "{text}");
+            let kept = Config::parse(&text).written_into(&text, &Config::parse(&text));
+            assert!(kept.starts_with(&format!("{text}\r\n")) && kept.matches("\r\nlog = ").count() == 0, "stays as it was written: {kept}");
         }
+        let blank: String = SETTINGS.iter().map(|(name, _)| format!("{name} =\r\n")).collect();
+        assert_eq!(Config::parse(&blank), Config::DEFAULT, "blank means the default");
+        assert_eq!(Config::parse("; key = F9").key, Config::DEFAULT.key);
     }
 
     #[test]
@@ -265,6 +335,6 @@ mod tests {
         assert_eq!(Config::parse(&text), Config { view: View::Off, x: 77.0, ..before });
         let text = Config { y: 200.0, ..before }.written_into(&text, &before);
         assert_eq!((Config::parse(&text).y, Config::parse(&text).x), (200.0, 77.0));
-        assert_eq!(text.lines().count(), 6 + 7 * 2);
+        assert_eq!(text.lines().count(), 6 + 12 * 2);
     }
 }

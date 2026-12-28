@@ -30,6 +30,11 @@ pub fn open(path: &Path) {
     });
 }
 
+/// Nothing is written otherwise, so anything that takes work to put into words can be skipped.
+pub fn on() -> bool {
+    QUEUE.get().is_some()
+}
+
 pub fn line(text: &str) {
     if let Some((sender, start)) = QUEUE.get() {
         let _ = sender.send(format!("{:>9.3} {text}", start.elapsed().as_secs_f32()));

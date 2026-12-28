@@ -3,7 +3,8 @@
 use crate::catalog::Catalog;
 use crate::config::{Config, Place};
 use crate::coop::Mate;
-use crate::fight::{Battle, Entry, Fight, Line, Tally, View};
+use crate::hotkey::Hotkey;
+use crate::fight::{Battle, Entry, Fight, Line, Source, Tally, View};
 use crate::pictures;
 use hudhook::imgui::{sys, Context, FontConfig, FontGlyphRanges, FontSource, TextureId};
 use std::cell::RefCell;
@@ -33,10 +34,6 @@ const FEED_STEP: f32 = 34.0;
 const PLATE_STRENGTH: f32 = 0.72;
 /// The whole widget, fully faded in and with the opacity setting at 100%.
 const OPACITY: f32 = 0.91;
-/// A session too tall for the screen slides towards the edge it is aligned to, then shrinks.
-/// These are how close to that edge it may slide, and how close to the other one it may grow.
-const FROM_TOP: [f32; 2] = [48.0, 20.0];
-const FROM_BOTTOM: [f32; 2] = [100.0, 48.0];
 const SLOTS_HEIGHT: f32 = HEAD_HEIGHT + 15.0 + TILE[1] + 23.0;
 const PLAYER_GAP: f32 = 32.0;
 const FEED_GAP: f32 = 14.0;
@@ -345,8 +342,8 @@ pub fn draw(art: &Art, names: &Catalog, config: &Config, screen: [f32; 2], scene
     let [wide, tall] = screen.map(|s| s / art.scale);
     // A full session is taller than the screen, so everything shrinks until it fits.
     let place = config.place();
-    let [near, far] = if place.bottom { FROM_BOTTOM } else { FROM_TOP };
-    let fit = (config.size / 100.0).min((tall - far - place.y.min(near)) / height).max(0.3);
+    let far = place.far;
+    let fit = (config.size / 100.0).min((tall - far - place.y.min(place.near)) / height).max(0.3);
     // Wherever it was put, all of it stays on the screen.
     let (aside, off) = (place.x.min(wide - INNER * fit), place.y.min(tall - far - height * fit).max(0.0));
     let pen = Pen { art, face: &art.upright, scale: art.scale * fit, list: unsafe { sys::igGetBackgroundDrawList() }, alpha: scene.alpha * OPACITY * config.opacity / 100.0 };
@@ -379,13 +376,47 @@ pub fn draw(art: &Art, names: &Catalog, config: &Config, screen: [f32; 2], scene
     }
 }
 
+/// Asks for a new hotkey, then shows the one that was pressed.
+pub fn hotkey(art: &Art, screen: [f32; 2], now: Hotkey, caught: Option<Hotkey>) {
+    const WIDTH: f32 = 520.0;
+    let pen = Pen { art, face: &art.upright, scale: art.scale, list: unsafe { sys::igGetForegroundDrawList() }, alpha: 1.0 };
+    let middle = screen[0] / art.scale / 2.0;
+    let line = |y: f32, size: f32, color: u32, text: &str| {
+        let size = (size * (WIDTH - 40.0) / pen.width(size, text)).min(size);
+        pen.text(middle - pen.width(size, text) / 2.0, y, size, color, text);
+    };
+    pen.plate([middle - WIDTH / 2.0, 480.0, WIDTH, 120.0], 0.95);
+    match caught {
+        Some(key) => {
+            line(518.0, 18.0, SOFT, "New hotkey");
+            line(562.0, 34.0, PLAYERS[0].0, &key.to_string());
+        }
+        None => {
+            line(520.0, 26.0, CREAM, "Press the new hotkey");
+            line(552.0, 18.0, SOFT, "Alone, or while holding Ctrl, Shift or Alt");
+            line(580.0, 18.0, SOFT, &format!("Now it's {now}. Esc keeps it."));
+        }
+    }
+}
+
 /// Left, top, right and bottom of what the settings alone claim on a 1080p screen: my own card
 /// with the feed. Friends, the view and fights don't count, so it only changes with the settings.
 pub fn usual_area(config: &Config) -> [f32; 4] {
+    area(config, SLOTS_HEIGHT + FEED_GAP + FEED_LINES as f32 * FEED_STEP)
+}
+
+/// The same if a friend's card may be there too.
+pub fn area_with_friend(config: &Config) -> [f32; 4] {
+    let alone = usual_area(config);
+    let both = area(config, SLOTS_HEIGHT * 2.0 + PLAYER_GAP + FEED_GAP + FEED_LINES_TOGETHER as f32 * FEED_STEP);
+    // Two cards can end up smaller than one, so narrower too.
+    [alone[0].min(both[0]), alone[1].min(both[1]), alone[2].max(both[2]), alone[3].max(both[3])]
+}
+
+fn area(config: &Config, height: f32) -> [f32; 4] {
     let place = config.place();
-    let [near, far] = if place.bottom { FROM_BOTTOM } else { FROM_TOP };
-    let height = SLOTS_HEIGHT + FEED_GAP + FEED_LINES as f32 * FEED_STEP;
-    let fit = (config.size / 100.0).min((1080.0 - far - place.y.min(near)) / height);
+    let far = place.far;
+    let fit = (config.size / 100.0).min((1080.0 - far - place.y.min(place.near)) / height);
     let (width, height) = (INNER * fit, height * fit);
     let (aside, off) = (place.x.min(1920.0 - width), place.y.min(1080.0 - far - height).max(0.0));
     let left = if place.right { 1920.0 - aside - width } else { aside };
@@ -563,8 +594,14 @@ fn feed_line(pen: &Pen, fresh: f32, names: &Catalog, x: f32, y: f32, entry: &Ent
             let (name, icon) = names.describe(source);
             (name, icon, CREAM, "")
         }
-        Line::Taken => ("Hit taken", None, RED, "\u{2212}"),
-        Line::Healed => ("Healed", Some(pictures::FLASK), GREEN, "+"),
+        Line::Taken(source) => {
+            let (name, icon) = names.describe(source);
+            (if source == Source::Other { "Lost HP" } else { name }, icon, RED, "\u{2212}")
+        }
+        Line::Healed(source) => {
+            let (name, icon) = names.describe(source);
+            (name, icon.or(Some(pictures::FLASK)), GREEN, "+")
+        }
     };
     if let Some(icon) = icon {
         bright.faded(0.42).image(pictures::GLOW, [x + 3.0, y - 1.0, 52.0, HEIGHT + 2.0]);

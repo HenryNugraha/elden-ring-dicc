@@ -2,8 +2,10 @@
 //! The effect and HP functions are the game's own code. Only the hit function's body is swapped
 //! for a stub, because the real one needs a whole running game around it.
 
-use dicc::fight::Hud;
-use dicc::{game, hooks, log};
+use dicc::credit::{Blow, Wound};
+use dicc::fight::{Hud, Line};
+use dicc::share::Message;
+use dicc::{coop, game, hooks, log};
 use std::ffi::c_void;
 use std::time::Duration;
 use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
@@ -153,17 +155,18 @@ fn credits_every_hp_change() {
         let bar: unsafe extern "system" fn(usize, i32) -> usize = std::mem::transmute(base + 0x76eff0);
         let clear_bars: unsafe extern "system" fn(usize) = std::mem::transmute(base + 0x76eae0);
         clear_bars(hud);
-        assert!(!any_bar() && !game::boss_fight(base));
+        assert!(!any_bar() && game::bosses(base).is_empty());
         for i in 0..3 {
+            put(bar(hud, i), 0x0, 904_730_000 + i);
             put(bar(hud, i), 0x8, 0x1e0b_0000_12d0_0002u64);
-            assert!(any_bar() && game::boss_fight(base), "bar {i}");
+            assert!(any_bar() && game::bosses(base) == [904_730_000 + i], "bar {i}");
             clear_bars(hud);
-            assert!(!any_bar() && !game::boss_fight(base));
+            assert!(!any_bar() && game::bosses(base).is_empty());
         }
         put(data, 0xc0, 1u8);
-        assert!(!game::boss_fight(base), "the flag alone, left on after a co-op boss");
+        assert!(game::bosses(base).is_empty(), "the flag alone, left on after a co-op boss");
         put(base, 0x3d72910, 0usize);
-        assert!(!game::boss_fight(base), "a loading screen");
+        assert!(game::bosses(base).is_empty(), "a loading screen");
         put(base, 0x3d64fb8, before);
 
         // Where I stand, compared with the game's own "where is this body" and "which part of the map".
@@ -201,6 +204,28 @@ fn credits_every_hp_change() {
         put(gear, 0x8, [1, 0, 0]);
         put(gear, 0x7c + 4, 9_270_005);
 
+        // My last cast, written by the game's own "this spell is being cast now". It asks my
+        // character for my spell list next, which isn't there.
+        let magic = blank(0x40);
+        assert_eq!(game::last_cast(base), None, "no spells on this character yet");
+        put(game::read::<usize>(me.chr, 0x190), 0x60, magic);
+        put(magic, 0x8, me.chr);
+        assert_eq!(game::last_cast(base), None, "nothing cast yet");
+        let casts: unsafe extern "system" fn(usize, i32) = std::mem::transmute(base + 0x4545f0);
+        casts(magic, 6201);
+        assert_eq!(game::last_cast(base), Some(6201));
+
+        // My animations, queued by the game's own "play this one".
+        let time_act = blank(0x100);
+        assert!(game::my_animations(base).is_empty(), "no body to move yet");
+        put(game::read::<usize>(me.chr, 0x190), 0x18, time_act);
+        assert!(game::my_animations(base).is_empty(), "nothing played yet");
+        let play: unsafe extern "system" fn(usize, i32, f32, f32, f32) = std::mem::transmute(base + 0x430f40);
+        (0..11).for_each(|n| play(time_act, 600_040_000 + n, 0.0, 0.0, 1.0));
+        play(time_act, 600_040_010, 0.1, 0.0, 1.0);
+        let latest = game::my_animations(base);
+        assert_eq!((latest.len(), latest[0], latest[1]), (9, 600_040_010, 600_040_009), "around the ring, each one once");
+
         // Stub body: HP -= damage, through the game's real HP setter.
         let body = base + game::HIT.rva + 11;
         let mut old = 0;
@@ -222,6 +247,9 @@ fn credits_every_hp_change() {
             put(i, 0x1d8, source);
             i
         };
+        // 0. my sword during Lion's Claw, which the animations above are from
+        hit(enemy.damage, me.chr, info(600, 9_000_025, me.chr), 0, 0);
+        (0..10).for_each(|n| play(time_act, 30_000 + n, 0.0, 0.0, 1.0));
         // 1. my sword
         hit(enemy.damage, me.chr, info(500, 9_000_025, me.chr), 0, 0);
         // 2. my spell: the weapon says staff, the projectile says which spell
@@ -236,7 +264,7 @@ fn credits_every_hp_change() {
         // 3b. an aura of mine that names nothing, while I hold Hinokami
         let glow = blank(0x1000);
         put(glow, 0, table(bullet_kind));
-        put(glow, 0x4b0, 77i32);
+        put(glow, 0x4b0, 105_000_300i32); // one that normal attacks use too, so not from the skill
         put(glow, 0x4cc, [-1i32; 3]);
         hit(enemy.damage, me.chr, info(20, -1, glow), 0, 0);
         // 4. the enemy hits me
@@ -289,12 +317,65 @@ fn credits_every_hp_change() {
         for part in burn.into_iter().filter(|p| *p != 0) {
             change(enemy.data, part, 0, 0, 1.0, 1.0, 0);
         }
-        // 6. a flask on me: nobody else involved
-        change(me.data, 250, 0, 0, 1.0, 1.0, 0);
-        // 7. healing past full counts only what was really restored
+        assert_eq!(from, 0x1111, "bleed is credited to me");
+
+        // Effects on me, worked out by the game's own code. It gives three changes, applied one by one.
+        let usual_row = |id: i32, flat: i32, flask: i32, state: u16, apart: u8| {
+            let (entry, row) = (blank(0x100), blank(0x400));
+            [0x118, 0x120, 0x304].iter().for_each(|o| put(row, *o, 1f32));
+            [0x147, 0x15e, 0x15f, 0x258].iter().for_each(|o| put(row, *o, 100u8));
+            put(row, 0xa0, flat);
+            put(row, 0x2f8, flask);
+            put(row, 0x156, state);
+            put(row, 0x160, apart);
+            put(entry, 0, row);
+            put(entry, 0x8, id);
+            [0x50, 0x54, 0x58, 0x5c].iter().for_each(|o| put(entry, *o, 1f32));
+            put(entry, 0x60, 4u32);
+            put(entry, 0x68, 0x2222u64);
+            entry
+        };
+        let on_me = |entries: &[usize]| {
+            let effects = blank(0x100);
+            put(effects, 0x10, me.chr);
+            put(effects, 0x8, entries[0]);
+            entries.windows(2).for_each(|pair| put(pair[0], 0x30, pair[1]));
+            let (mut from, mut tag, mut out) = (u64::MAX, 0xfeu8, [0i32; 3]);
+            tick(effects, 2000, &mut from, &mut tag, &mut out, 0);
+            println!("game worked out on me: {out:?}");
+            out.into_iter().filter(|p| *p != 0).for_each(|part| change(me.data, part, 0, 0, 1.0, 1.0, 0));
+            out
+        };
+        // 6. rot from the enemy, and a swamp whose damage is kept apart
+        assert_eq!(on_me(&[usual_row(21_004, 90, 0, 5, 0)]), [-90, 0, 0]);
+        assert_eq!(on_me(&[usual_row(21_004, 30, 0, 5, 8)]), [0, 0, -30]);
+        // 7. a flask, while Blessed Dew Talisman ticks
+        assert_eq!(on_me(&[usual_row(350_200, -4, 0, 0, 0), usual_row(501_000, 0, -300, 0, 0)]), [4, 300, 0]);
+        // 8. a heal nothing explains, past full: counts what was really restored
         change(me.data, 9999, 0, 0, 1.0, 1.0, 0);
         assert_eq!(game::hp(me.data), 2000);
-        assert_eq!(from, 0x1111, "bleed is credited to me");
+
+        // 9. a duel. My hit on another player does nothing here, and their DICC says what it did.
+        let friend = someone(0x4444, 0, 1, 1500);
+        *coop::MATES.lock().unwrap() = vec![coop::Mate { id: 7, name: "Aldric".into(), chr: friend.chr, handle: 0x4444, up: Some(true) }];
+        let swing = |damage: i32, attack: i32, by: usize| {
+            let i = info(damage, 9_000_025, by);
+            put(i, 0x40, attack);
+            i
+        };
+        hit(friend.damage, me.chr, swing(0, 300, me.chr), 0, 1);
+        assert_eq!(game::hp(friend.data), 1500);
+        hooks::landed(0x4444, &[Wound { by: 1, blow: Blow::Hit { attack: 300, weapon: -1 }, lost: 43 }]);
+        // 10. their hit and their bleed on me, for their DICC to count
+        coop::OUTBOX.lock().unwrap().take(hooks::now(), &[]);
+        hit(me.damage, friend.chr, swing(108, 301, friend.chr), 0, 0);
+        let bleed = usual_row(6410, 290, 0, 6, 0);
+        put(bleed, 0x68, 0x4444u64);
+        let bled = -on_me(&[bleed])[0];
+        assert!(bled > 0 && game::hp(me.data) == 2000 - 108 - bled);
+        let told: Vec<Wound> = coop::OUTBOX.lock().unwrap().take(hooks::now(), &[(0x4444, 7)]).into_iter().filter_map(|m| if let Message::Wounds(w) = m { Some(w) } else { None }).flatten().collect();
+        assert_eq!(told, [Wound { by: 7, blow: Blow::Hit { attack: 301, weapon: 9_000_025 }, lost: 108 }, Wound { by: 7, blow: Blow::Effect { id: 6410, state: 6 }, lost: bled }]);
+        assert_eq!(bled, 290);
     }
     std::thread::sleep(Duration::from_millis(700));
     let text = std::fs::read_to_string(&path).unwrap();
@@ -304,16 +385,21 @@ fn credits_every_hp_change() {
         use dicc::fight::Source::*;
         let counter = hooks::COUNTER.lock().unwrap();
         let fight = counter.shown(hooks::now()).expect("a fight is on");
-        let got: Vec<_> = fight.slots(6).0.iter().map(|t| (t.source, t.damage)).collect();
-        assert_eq!(got, [(Status(6), 1450), (Spell(4000), 1400), (Weapon(9_000_000), 1000), (SpiritAsh(57_000_000), 40), (Weapon(9_270_000), 20), (Burn(9020), 4)]);
-        assert_eq!((fight.taken, fight.healed), (300, 300));
+        let got: Vec<_> = fight.slots(7).0.iter().map(|t| (t.source, t.damage)).collect();
+        assert_eq!(got, [(Status(6), 1450), (Spell(4000), 1400), (Weapon(9_000_000), 1043), (Skill(100), 600), (SpiritAsh(57_000_000), 40), (Weapon(9_270_000), 20), (Burn(9020), 4)]);
+        assert_eq!((fight.taken, fight.healed), (420 + 108 + 290, 420));
+        let mine: Vec<_> = fight.feed(32).filter(|e| !matches!(e.line, Line::Dealt(_))).map(|e| (e.line, e.amount)).collect();
+        let flask = dicc::catalog::names().effect(501_000).unwrap();
+        assert_eq!(mine, [(Line::Taken(Status(6)), 290), (Line::Taken(Enemy(0, 0x4444)), 108), (Line::Healed(flask), 300), (Line::Taken(Status(5)), 120), (Line::Taken(Enemy(43_110_010, 0x2222)), 300)], "regen isn't in the feed");
     }
+    has(&["HP -600 ", "HIT by ME", "animations=[600040010, ", "why [Animation]"]);
     has(&["HP -500 ", "HIT by ME", "weapon=9000025"]);
-    has(&["HP -700 ", "HIT by ME", "magic=4000"]);
+    has(&["HP -700 ", "HIT by ME", "magic=4000", "cast=6201", "animations=[30009, ", "why [Named]"]);
     has(&["HP -40 ", "HIT by chr(handle=3333", "team=47"]);
     has(&["Burned(Burn(9020), 4)"]);
     has(&["HP -300 ", "on ME", "HIT by chr(handle=2222"]);
     has(&["EFFECT from=1111", "id=6400 state=6"]);
-    has(&["HP +250 ", "on ME", "OTHER"]);
-    has(&["HP +50 ", "on ME", "OTHER"]);
+    has(&["HP +300 ", "on ME", "EFFECT", "id=501000"]);
+    has(&["HP +4 ", "on ME", "Regen(4)"]);
+    has(&["HP +116 ", "on ME", "OTHER"]);
 }

@@ -17,7 +17,7 @@ fn ernativeui_takes_the_page() {
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("ERNativeUI.ini"), "[Logging]\r\nEnableLog = 1\r\n[Localization]\r\nLanguage = english\r\n[Runtime]\r\nRegistrationQuietMs = 300\r\n").unwrap();
-    std::fs::write(folder.join("dicc.ini"), "key = K\r\nx = 53\r\nopacity = 73\r\n").unwrap();
+    std::fs::write(folder.join("dicc.ini"), "key = Ctrl+K\r\nx = 53\r\nopacity = 73\r\n").unwrap();
     let host = folder.join("ERNativeUI.dll");
     std::fs::copy(HOST, &host).unwrap();
 
@@ -35,5 +35,5 @@ fn ernativeui_takes_the_page() {
     let committed = theirs.lines().find(|l| l.contains("Provider committed: id=dicc ")).expect("page not taken");
     assert!(committed.contains("pages=3 rows=11"), "{committed}");
     let compiled = theirs.lines().find(|l| l.contains("Compiled menu:")).expect("menu not built");
-    assert!(compiled.contains("popupChoices=1") && compiled.contains("customSliders=4"), "{compiled}");
+    assert!(compiled.contains("customSliders=4"), "{compiled}");
 }

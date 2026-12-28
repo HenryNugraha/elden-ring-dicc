@@ -1,9 +1,9 @@
 //! DICC's page in the game's own options menu, if ERNativeUI is installed. Without it the same
 //! settings are in dicc.ini.
 
-use crate::config::{key_name, Config, Move, Position};
-use crate::erui::{self, Api, Choice, GetApi, Moved, Provider, SetValue, Slider, Submenu, Text, View};
-use crate::{hooks, log, settings};
+use crate::config::{Config, Position};
+use crate::erui::{self, AddRow, Api, Button, Choice, GetApi, Moved, Provider, SetValue, Slider, Submenu, Text, View};
+use crate::{hooks, hotkey, log, settings};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -27,6 +27,11 @@ unsafe extern "C" fn chosen(row: *mut c_void, index: u8) {
 
 unsafe extern "C" fn slid(row: *mut c_void, moved: *const Moved) {
     pick(&*row.cast::<Pick>(), (*moved).index as usize);
+}
+
+/// The overlay asks for the key and saves it.
+unsafe extern "C" fn choose_hotkey(_: *mut c_void) {
+    hotkey::start_catching();
 }
 
 /// The Position row, once it's there: how to change it, our provider and the row.
@@ -71,15 +76,6 @@ fn steps(from: usize, to: usize, step: usize, now: f32) -> Vec<f32> {
     all
 }
 
-/// F1 to F12. Letters and digits don't fit in the game's list, so only one in use is added.
-fn keys(now: i32) -> Vec<i32> {
-    let mut all: Vec<i32> = (0x70..=0x7b).collect();
-    if !all.contains(&now) {
-        all.push(now);
-    }
-    all
-}
-
 struct Page {
     api: Api,
     provider: u64,
@@ -97,14 +93,14 @@ impl Page {
         ok(add(&self.api, [View::new(&label), View::new(&help)], &values, row, &mut handle)).map(|()| handle)
     }
 
-    unsafe fn choice(&self, popup: bool, label: &str, help: &str, values: &[String], initial: usize, pick: Pick) -> Result<u64, u32> {
-        self.row(label, help, values, pick, |api, [label, help], options, row, handle| {
-            let add = if popup { api.add_popup_choice } else { api.add_inline_choice }.unwrap();
+    /// `add` says how to choose: with left and right, or from a dropdown.
+    unsafe fn choice(&self, add: Option<AddRow<Choice>>, label: &str, help: &str, values: &[String], initial: usize, pick: Pick) -> Result<u64, u32> {
+        self.row(label, help, values, pick, |_, [label, help], options, row, handle| {
             let choice = Choice {
                 size: size_of::<Choice>() as u32, flags: 0, label, help, changed: chosen, row,
                 options: options.as_ptr(), count: options.len() as u32, initial: initial as u8, reserved: [0; 3],
             };
-            add(self.provider, self.page, &choice, handle)
+            add.unwrap()(self.provider, self.page, &choice, handle)
         })
     }
 
@@ -125,6 +121,16 @@ impl Page {
         })
     }
 
+    unsafe fn hotkey_button(&self) -> Result<(), u32> {
+        // The game shows a button's label twice: as the row's name, and in the box that is clicked.
+        let (label, help) = (utf16("Click to Change Hotkey"), utf16("Switches between slots with feed, slots only, and off."));
+        let button = Button {
+            size: size_of::<Button>() as u32, flags: 0, label: View::new(&label), help: View::new(&help),
+            pressed: choose_hotkey, row: std::ptr::null_mut(), enabled: 1, reserved: 0,
+        };
+        ok(self.api.add_button.unwrap()(self.provider, self.page, &button, &mut 0))
+    }
+
     /// A button here that opens a page of its own.
     unsafe fn submenu(&self, label: &str, title: &str, help: &str) -> Result<Self, u32> {
         let (label, title, help) = (utf16(label), utf16(title), utf16(help));
@@ -138,25 +144,23 @@ impl Page {
     }
 
     unsafe fn fill(&self, now: Config) -> Result<(), u32> {
-        let keys = keys(now.key);
-        let names: Vec<String> = keys.iter().map(|k| key_name(*k)).collect();
-        let at = keys.iter().position(|k| *k == now.key).unwrap_or(0);
-        self.choice(true, "Hotkey", "Switches between slots with feed, slots only, and off.", &names, at, Box::new(move |c, i| c.key = keys.get(i).copied().unwrap_or(c.key)))?;
+        self.hotkey_button()?;
         let places = Position::ALL.map(|(_, name)| name.to_owned());
         let at = Position::ALL.iter().position(|(p, _)| *p == now.position).unwrap_or(0);
-        let row = self.choice(false, "Position", "Custom uses what is set in Custom Position.", &places, at, Box::new(|c, i| c.position = Position::ALL.get(i).map_or(c.position, |(p, _)| *p)))?;
+        let (inline, dropdown) = (self.api.add_inline_choice, self.api.add_popup_choice);
+        let row = self.choice(dropdown, "Position", "Custom uses what is set in Custom Position.", &places, at, Box::new(|c, i| c.position = Position::ALL.get(i).map_or(c.position, |(p, _)| *p)))?;
         let _ = POSITION.set((self.api.set_value.unwrap(), self.provider, row));
         let custom = self.submenu("Custom Position", "Custom Position", "Changing anything here sets Position to Custom.")?;
+        let sides = ["Right".into(), "Left".into()];
+        custom.choice(inline, "Horizontal Align", "Which side Horizontal Position is measured from.", &sides, now.left.into(), moving(Box::new(|c, i| c.left = SECOND.get(i).copied().unwrap_or(c.left))))?;
         let edges = ["Top".into(), "Bottom".into()];
-        custom.choice(false, "Vertical Align", "From the bottom it stacks upwards.", &edges, now.bottom.into(), moving(Box::new(|c, i| c.bottom = SECOND.get(i).copied().unwrap_or(c.bottom))))?;
-        custom.slider("Horizontal Position", "Distance from the right side of the screen.", "", steps(0, 1480, 10, now.x), now.x, moving, |c, v| c.x = v)?;
+        custom.choice(inline, "Vertical Align", "From the bottom it stacks upwards.", &edges, now.bottom.into(), moving(Box::new(|c, i| c.bottom = SECOND.get(i).copied().unwrap_or(c.bottom))))?;
+        custom.slider("Horizontal Position", "Distance from the side chosen in Horizontal Align.", "", steps(0, 1480, 10, now.x), now.x, moving, |c, v| c.x = v)?;
         custom.slider("Vertical Position", "Distance from the edge chosen in Vertical Align.", "", steps(0, 1000, 10, now.y), now.y, moving, |c, v| c.y = v)?;
+        let when = ["Auto".into(), "Never".into()];
+        self.choice(inline, "Move Overlapping UI", "Auto moves loot, compass, and bars of debuffs, friends or spirit ashes if this widget would cover them.", &when, (!now.move_ui).into(), Box::new(|c, i| c.move_ui = SECOND.get(i).map_or(c.move_ui, |never| !never)))?;
         self.slider("Opacity", "100% is as solid as it gets.", "%", steps(10, 100, 5, now.opacity), now.opacity, |pick| pick, |c, v| c.opacity = v)?;
         self.slider("Size", "After a change, text is at its sharpest from the next launch.", "%", steps(50, 150, 5, now.size), now.size, |pick| pick, |c, v| c.size = v)?;
-        let when = Move::ALL.map(|(_, name)| name.to_owned());
-        let at = |how: Move| Move::ALL.iter().position(|(m, _)| *m == how).unwrap_or(0);
-        self.choice(false, "Move Debuff Bars", "Auto: to the lower middle, only if this widget is set to their spot.", &when, at(now.bars), Box::new(|c, i| c.bars = Move::ALL.get(i).map_or(c.bars, |(m, _)| *m)))?;
-        self.choice(false, "Move Loot", "Auto: to the lower middle, only if this widget is set to its spot.", &when, at(now.loot), Box::new(|c, i| c.loot = Move::ALL.get(i).map_or(c.loot, |(m, _)| *m)))?;
         Ok(())
     }
 }
@@ -209,7 +213,7 @@ unsafe fn register(api: Api, module: HMODULE) -> Result<(), u32> {
     };
     ok(api.register.unwrap()(&about, &mut provider, &mut root))?;
     let (abort, commit) = (api.abort.unwrap(), api.commit.unwrap());
-    let page = Page { api, provider, page: root }.submenu(SHORT_NAME, NAME, "Hotkey, position, opacity, size and when it hides.");
+    let page = Page { api, provider, page: root }.submenu(SHORT_NAME, NAME, "Hotkey, position, opacity, size and moving the game's own UI.");
     let filled = page.and_then(|page| page.fill(settings::now()));
     if filled.is_err() {
         abort(provider);
@@ -257,13 +261,22 @@ mod tests {
         erui::OK
     }
 
+    /// What the hotkey's button calls.
+    static BUTTON: Mutex<Option<unsafe extern "C" fn(*mut c_void)>> = Mutex::new(None);
+
+    unsafe extern "C" fn add_button(_: u64, _: u64, b: *const Button, _: *mut u64) -> u32 {
+        *BUTTON.lock().unwrap() = Some((*b).pressed);
+        erui::OK
+    }
+
     #[test]
     fn every_row_changes_its_own_setting() {
-        let start = Config { key: 0x4b, position: Position::Middle, bottom: true, x: 53.0, bars: Move::Never, loot: Move::Always, ..Config::DEFAULT };
+        let start = Config { position: Position::MiddleRight, left: true, bottom: true, x: 53.0, move_ui: false, ..Config::DEFAULT };
         settings::change(|c| *c = start);
         let mut api = Api::empty();
         api.add_inline_choice = Some(add_choice);
         api.add_popup_choice = Some(add_choice);
+        api.add_button = Some(add_button);
         api.add_custom_slider = Some(add_slider);
         api.set_value = Some(set_value);
         api.add_submenu = Some(add_submenu);
@@ -278,10 +291,10 @@ mod tests {
         };
         let rows = ROWS.lock().unwrap();
         for (row, first) in rows.iter().zip([
-            Config { key: 0x70, ..start }, Config { position: Position::Top, ..start },
+            Config { position: Position::TopRight, ..start }, Config { left: false, position: Position::Custom, ..start },
             Config { bottom: false, position: Position::Custom, ..start }, Config { x: 0.0, position: Position::Custom, ..start },
-            Config { y: 0.0, position: Position::Custom, ..start }, Config { opacity: 10.0, ..start }, Config { size: 50.0, ..start },
-            Config { bars: Move::Auto, ..start }, Config { loot: Move::Auto, ..start },
+            Config { y: 0.0, position: Position::Custom, ..start }, Config { move_ui: true, ..start },
+            Config { opacity: 10.0, ..start }, Config { size: 50.0, ..start },
         ]) {
             let (Row::Choice(.., count, _) | Row::Slider(.., count, _)) = *row;
             let initial = match *row { Row::Choice(.., i) => i.into(), Row::Slider(.., i) => i };
@@ -290,8 +303,13 @@ mod tests {
             assert_eq!(changed(row, initial), start, "starts on what is set now, even in between steps");
             assert_eq!(changed(row, 999), start, "nonsense changes nothing");
         }
-        assert_eq!(*PAGES.lock().unwrap(), [1, 1, 2, 2, 2, 1, 1, 1, 1], "the three custom ones are on a page of their own");
-        assert_eq!(*SHOWN.lock().unwrap(), [(1, 3); 3], "only the three rows that move it switch Position to Custom");
+        assert_eq!(*PAGES.lock().unwrap(), [1, 2, 2, 2, 2, 1, 1, 1], "the four custom ones are on a page of their own");
+        assert_eq!(*SHOWN.lock().unwrap(), [(0, 6); 4], "only the four rows that move it switch Position to Custom");
+
+        // The keys themselves are tried out in hotkey.rs. Nobody presses any here.
+        assert!(hotkey::catching(false).is_none());
+        unsafe { BUTTON.lock().unwrap().unwrap()(std::ptr::null_mut()) };
+        assert_eq!(hotkey::catching(false), Some(None), "waits for a key");
         settings::change(|c| *c = Config::DEFAULT);
     }
 }

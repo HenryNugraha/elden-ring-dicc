@@ -6,8 +6,8 @@ use std::ffi::c_void;
 pub const VERSION: u32 = 1 << 16 | 2;
 pub const OK: u32 = 0;
 pub const NOT_READY: u32 = 2;
-/// Submenus, inline choices, popup choices and custom sliders.
-pub const NEEDED: u64 = 1 << 3 | 1 << 8 | 1 << 9 | 1 << 17;
+/// Buttons, submenus, inline choices, dropdowns and custom sliders.
+pub const NEEDED: u64 = 1 << 2 | 1 << 3 | 1 << 8 | 1 << 9 | 1 << 17;
 
 /// Text for the player is UTF-16, ids are plain bytes. Both are copied during the call.
 #[repr(C)]
@@ -45,6 +45,18 @@ pub struct Submenu {
     pub help: Text,
     pub title: Text,
     pub page_help: Text,
+    pub enabled: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Button {
+    pub size: u32,
+    pub flags: u32,
+    pub label: Text,
+    pub help: Text,
+    pub pressed: unsafe extern "C" fn(row: *mut c_void),
+    pub row: *mut c_void,
     pub enabled: u32,
     pub reserved: u32,
 }
@@ -105,8 +117,10 @@ pub struct Api {
     pub version: u32,
     pub capabilities: u64,
     pub register: Option<unsafe extern "C" fn(*const Provider, provider: *mut u64, page: *mut u64) -> u32>,
-    button_toggle_slider: [usize; 3],
+    pub add_button: Option<AddRow<Button>>,
+    toggle_slider: [usize; 2],
     pub add_inline_choice: Option<AddRow<Choice>>,
+    /// A dropdown: opens a list of all its options.
     pub add_popup_choice: Option<AddRow<Choice>>,
     pub add_submenu: Option<unsafe extern "C" fn(provider: u64, page: u64, *const Submenu, child: *mut u64, handle: *mut u64) -> u32>,
     presentation: usize,
@@ -114,6 +128,8 @@ pub struct Api {
     pub abort: Option<unsafe extern "C" fn(provider: u64) -> u32>,
     /// Changes what a row shows, without calling back.
     pub set_value: Option<SetValue>,
+    /// Its message boxes among them. Another mod that hooks the same game functions, such as
+    /// Character Preset Manager, switches those off, so nothing here relies on them.
     get_value_to_numeric_slider: [usize; 30],
     pub add_custom_slider: Option<AddRow<Slider>>,
     custom_slider_values: [usize; 2],
